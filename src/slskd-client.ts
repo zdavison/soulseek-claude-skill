@@ -1,4 +1,4 @@
-import type { SlskdSearchResponse, TransferPhase, TransferStatus } from "./types";
+import type { SlskdHealth, SlskdSearchResponse, TransferPhase, TransferStatus } from "./types";
 
 export function normalizePhase(rawState: string): TransferPhase {
   const s = rawState.toLowerCase();
@@ -9,19 +9,29 @@ export function normalizePhase(rawState: string): TransferPhase {
   return "queued";
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+// Tunables for riding out a Soulseek reconnect; injectable so tests don't wait.
+export interface SlskdClientOptions {
+  sleep?: (ms: number) => Promise<void>;
+  reconnectAttempts?: number;
+  reconnectPollMs?: number;
+}
 
 export class SlskdClient {
-  constructor(private baseUrl: string, private apiKey: string) {
+  private sleep: (ms: number) => Promise<void>;
+  private reconnectAttempts: number;
+  private reconnectPollMs: number;
+
+  constructor(private baseUrl: string, private apiKey: string, opts: SlskdClientOptions = {}) {
     this.baseUrl = baseUrl.replace(/\/$/, "");
+    this.sleep = opts.sleep ?? sleep;
+    this.reconnectAttempts = opts.reconnectAttempts ?? 15;
+    this.reconnectPollMs = opts.reconnectPollMs ?? 1_000;
   }
 
-  /**
-   * Makes an authenticated request to slskd. Suppresses 404 (returns the response)
-   * so polling callers can check res.ok; callers MUST check res.ok before using the body.
-   */
-  private async req(path: string, init: RequestInit = {}): Promise<Response> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
+  private send(path: string, init: RequestInit): Promise<Response> {
+    return fetch(`${this.baseUrl}${path}`, {
       ...init,
       headers: {
         "X-Api-Key": this.apiKey,
@@ -29,27 +39,69 @@ export class SlskdClient {
         ...(init.headers ?? {}),
       },
     });
+  }
+
+  /**
+   * Makes an authenticated request to slskd. Suppresses 404 (returns the response)
+   * so polling callers can check res.ok; callers MUST check res.ok before using the body.
+   *
+   * A 409 means slskd is momentarily off the Soulseek network — the server closes
+   * the connection every few hours and slskd re-logs-in within seconds. Since a
+   * search or a download-monitor loop can straddle that window, wait for the login
+   * and replay the request once. Rejected requests never reached the network, so
+   * replaying a POST cannot double-enqueue.
+   */
+  private async req(path: string, init: RequestInit = {}, retryOnDisconnect = true): Promise<Response> {
+    let res = await this.send(path, init);
+    if (res.status === 409 && retryOnDisconnect && (await this.waitForReconnect())) {
+      res = await this.send(path, init);
+    }
     if (!res.ok && res.status !== 404) {
       throw new Error(`slskd ${init.method ?? "GET"} ${path} -> ${res.status} ${await res.text()}`);
     }
     return res;
   }
 
-  async health(): Promise<{ healthy: boolean; connected: boolean; version: string | null }> {
+  // Polls until slskd reports itself logged in again. Returns false if it doesn't.
+  private async waitForReconnect(): Promise<boolean> {
+    for (let i = 0; i < this.reconnectAttempts; i++) {
+      if ((await this.health()).connected) return true;
+      await this.sleep(this.reconnectPollMs);
+    }
+    return false;
+  }
+
+  /**
+   * Reports both liveness and Soulseek connectedness. These are NOT the same:
+   * /health only says the web host is up, so a slskd started without Soulseek
+   * credentials answers it happily while never logging in. `username` is the
+   * account slskd is logged in as — null when it has none, which is the
+   * signature of that credential-less daemon.
+   */
+  async health(): Promise<SlskdHealth> {
     let healthy = false;
     try {
       // /health is a public, unauthenticated endpoint; intentionally bypass req() and API key.
       const h = await fetch(`${this.baseUrl}/health`);
       healthy = h.ok;
     } catch { healthy = false; }
+    const down = { healthy, connected: false, version: null, username: null, state: null };
     try {
-      const a = await this.req("/api/v0/application");
-      if (!a.ok) return { healthy, connected: false, version: null };
+      // retryOnDisconnect=false: this IS the connectivity probe, so it must not
+      // recurse back into waitForReconnect.
+      const a = await this.req("/api/v0/application", {}, false);
+      if (!a.ok) return down;
       const body: any = await a.json();
       const state: string = body?.server?.state ?? "";
-      return { healthy, connected: /connected/i.test(state) && !/disconnected/i.test(state), version: body?.version ?? null };
+      return {
+        healthy,
+        connected: /connected/i.test(state) && !/disconnected/i.test(state),
+        version: body?.version ?? null,
+        username: body?.user?.username || null,
+        state: state || null,
+      };
     } catch {
-      return { healthy, connected: false, version: null };
+      return down;
     }
   }
 

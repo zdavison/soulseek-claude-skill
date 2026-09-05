@@ -2,8 +2,16 @@
 // (if not already up) and every caller awaits the same readiness promise.
 // Dependencies are injected so this is unit-testable without a real slskd,
 // binary, or network.
+//
+// Readiness means LOGGED IN TO SOULSEEK, not "the web host answers". slskd
+// serves GET /health as soon as its ASP.NET host is up, long before (or without
+// ever) logging in to the Soulseek network. Gating on /health let `search` run
+// against a disconnected daemon, which slskd rejects with
+// 409 "server connection must be connected and logged in".
 
+import { SlskdClient } from "./slskd-client";
 import { resolveSlskdBinaryDefault } from "./slskd-binary";
+import type { SlskdHealth } from "./types";
 
 // A detachable handle over the spawned child — just enough of Bun.Subprocess for
 // the launcher to unref() it. Returning this (rather than void) keeps the detach
@@ -14,7 +22,8 @@ export interface SpawnedProcess {
 
 export interface EnsureDeps {
   env: Record<string, string | undefined>;
-  fetch: (url: string) => Promise<{ ok: boolean }>;
+  // Liveness + connectedness in one call (see SlskdClient.health).
+  probe: (baseUrl: string) => Promise<SlskdHealth>;
   spawn: (cmd: string[], env: Record<string, string>) => SpawnedProcess;
   // Resolves a runnable slskd binary path: SLSKD_BINARY override, else a slskd
   // on PATH, else a cached/auto-downloaded release (see slskd-binary.ts). This
@@ -24,12 +33,12 @@ export interface EnsureDeps {
   now: () => number;
 }
 
-const HEALTH_TIMEOUT_MS = 60_000;
+const READY_TIMEOUT_MS = 60_000;
 const POLL_MS = 1_000;
 
 const defaultDeps: EnsureDeps = {
   env: process.env,
-  fetch: (url) => fetch(url),
+  probe: (baseUrl) => new SlskdClient(baseUrl, process.env.SLSKD_API_KEY ?? "").health(),
   spawn: (cmd, env) =>
     Bun.spawn(cmd, { env, stdout: "ignore", stderr: "ignore", stdin: "ignore" }),
   resolveBinary: (env) => resolveSlskdBinaryDefault(env),
@@ -54,21 +63,24 @@ export function ensureSlskd(deps: Partial<EnsureDeps> = {}): Promise<void> {
   return readiness;
 }
 
-async function isHealthy(d: EnsureDeps, baseUrl: string): Promise<boolean> {
-  try {
-    const res = await d.fetch(`${baseUrl}/health`);
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
 async function launch(d: EnsureDeps): Promise<void> {
   const baseUrl = (d.env.SLSKD_BASE_URL ?? "http://localhost:5030").replace(/\/$/, "");
-  if (await isHealthy(d, baseUrl)) return;
+  const first = await probeQuietly(d, baseUrl);
+  if (first.connected) return;
 
-  const bareKey = d.env.SLSKD_API_KEY;
-  if (!bareKey) throw new Error("SLSKD_API_KEY is required to launch slskd");
+  // Something already owns the port. We cannot restart it, so either wait for
+  // its login or explain why waiting is pointless.
+  if (first.healthy) {
+    if (!first.username) throw noAccountError(baseUrl, first);
+    return waitForLogin(d, baseUrl);
+  }
+
+  const bareKey = requireEnv(d.env, "SLSKD_API_KEY", "to launch slskd");
+  // Refuse to start an account-less slskd. It would answer /health forever,
+  // never log in, and — because it holds the port — poison every later task in
+  // this pod, which is exactly the stuck-Disconnected daemon this guards against.
+  requireEnv(d.env, "SLSKD_SLSK_USERNAME", "to log in to the Soulseek network");
+  requireEnv(d.env, "SLSKD_SLSK_PASSWORD", "to log in to the Soulseek network");
   const binary = await d.resolveBinary(d.env);
 
   const childEnv = stringEnv(d.env);
@@ -80,12 +92,51 @@ async function launch(d: EnsureDeps): Promise<void> {
   const child = d.spawn([binary], childEnv);
   child.unref();
 
-  const deadline = d.now() + HEALTH_TIMEOUT_MS;
+  return waitForLogin(d, baseUrl);
+}
+
+// Polls until slskd reports Connected+LoggedIn. Deliberately does NOT fail fast
+// on an empty username here: a slskd that is still starting reports no account
+// for a moment before its login lands.
+async function waitForLogin(d: EnsureDeps, baseUrl: string): Promise<void> {
+  const deadline = d.now() + READY_TIMEOUT_MS;
+  let last: SlskdHealth | null = null;
   while (d.now() < deadline) {
     await d.sleep(POLL_MS);
-    if (await isHealthy(d, baseUrl)) return;
+    last = await probeQuietly(d, baseUrl);
+    if (last.connected) return;
   }
-  throw new Error("slskd did not become healthy within 60s");
+  throw new Error(
+    `slskd did not connect to the Soulseek network within ${READY_TIMEOUT_MS / 1000}s ` +
+    `(${describe(baseUrl, last)}). Check the Soulseek credentials and slskd's own log.`,
+  );
+}
+
+function noAccountError(baseUrl: string, h: SlskdHealth): Error {
+  return new Error(
+    `slskd is running at ${baseUrl} but is not logged in to Soulseek and has no account ` +
+    `(${describe(baseUrl, h)}). It was started without SLSKD_SLSK_USERNAME / SLSKD_SLSK_PASSWORD ` +
+    `and will never connect. Stop that process and let it be relaunched with credentials.`,
+  );
+}
+
+function describe(baseUrl: string, h: SlskdHealth | null): string {
+  if (!h) return `${baseUrl} unreachable`;
+  return `healthy: ${h.healthy}, server state: ${h.state ?? "unknown"}, account: ${h.username ?? "none"}`;
+}
+
+async function probeQuietly(d: EnsureDeps, baseUrl: string): Promise<SlskdHealth> {
+  try {
+    return await d.probe(baseUrl);
+  } catch {
+    return { healthy: false, connected: false, version: null, username: null, state: null };
+  }
+}
+
+function requireEnv(env: Record<string, string | undefined>, key: string, why: string): string {
+  const v = env[key];
+  if (!v) throw new Error(`${key} is required ${why}`);
+  return v;
 }
 
 function stringEnv(env: Record<string, string | undefined>): Record<string, string> {

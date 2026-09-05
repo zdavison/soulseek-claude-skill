@@ -29,10 +29,16 @@ export SLSKD_API_KEY="$(openssl rand -hex 24)"
 
 - `SLSKD_API_KEY` (required) — the CLI sends it as `X-Api-Key`; `ensureSlskd()` launches
   slskd with the role-formatted primary key derived from the same value.
-- `SLSKD_SLSK_USERNAME` / `SLSKD_SLSK_PASSWORD` — Soulseek credentials passed to the
-  slskd child.
+- `SLSKD_SLSK_USERNAME` / `SLSKD_SLSK_PASSWORD` (required) — Soulseek credentials passed
+  to the slskd child. `ensureSlskd()` refuses to launch without them: an account-less
+  slskd answers `/health` forever, never logs in, and holds the port against every
+  later run.
 - `SLSKD_BASE_URL` (default `http://localhost:5030`), `SLSKD_HTTP_PORT`,
   `SLSKD_DOWNLOADS_DIR`, `SLSKD_APP_DIR` — optional overrides.
+
+One Soulseek account serves one client. A second slskd logging in as the same user
+evicts the first, and the two then fight over the session — so don't run this
+alongside another slskd on the same account.
 
 > Lost your Soulseek password? SoulseekQt stores it in **plaintext** in its `soulseek.scd1`
 > config (and on Windows, the `login` value under `HKCU\Software\Soulseek2\config`).

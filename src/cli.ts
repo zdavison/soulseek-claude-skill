@@ -47,10 +47,19 @@ export async function runCli(argv: string[], d: CliDeps): Promise<void> {
   const a = parseOpts(rest);
 
   switch (cmd) {
-    // Preflight: ensure slskd is up + connected, then report.
+    // Preflight: ensure slskd is up + logged in, then report. This is the
+    // diagnostic command, so an ensure() failure is reported (as `error` on the
+    // JSON line) rather than thrown — the caller still gets slskd's own view of
+    // why it is not usable.
     case "health": {
-      await d.ensure();
-      d.write(await d.client.health());
+      let error: string | null = null;
+      try {
+        await d.ensure();
+      } catch (e) {
+        error = e instanceof Error ? e.message : String(e);
+      }
+      const h = await d.client.health();
+      d.write(error === null ? h : { ...h, error });
       return;
     }
 

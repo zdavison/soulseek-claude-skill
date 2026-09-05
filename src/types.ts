@@ -64,3 +64,15 @@ export interface TransferStatus {
   percentComplete: number;
   averageSpeed: number;
 }
+
+// Result of a slskd liveness+connectedness probe. `healthy` is the web host
+// (GET /health); `connected` means logged in to the Soulseek network. A daemon
+// started without Soulseek credentials reports healthy:true, connected:false,
+// username:null forever, so the two fields must never be conflated.
+export interface SlskdHealth {
+  healthy: boolean;
+  connected: boolean;
+  version: string | null;
+  username: string | null;
+  state: string | null;   // raw slskd server.state, for diagnostics
+}

@@ -132,3 +132,77 @@ test("enqueue disambiguates by size when multiple files share the same filename"
   expect(posted).toBe(true);
   expect(id).toBe("tid-right");
 });
+
+test("health reports the logged-in username and the raw server state", () => {
+  mockFetch({
+    "/health": () => new Response("Healthy", { status: 200 }),
+    "/api/v0/application": () =>
+      Response.json({ version: "0.25.1", server: { state: "Connected, LoggedIn" }, user: { username: "thingsdoer" } }),
+  });
+  const c = new SlskdClient("http://localhost:5030", "k");
+  return c.health().then((h) => {
+    expect(h.username).toBe("thingsdoer");
+    expect(h.state).toBe("Connected, LoggedIn");
+  });
+});
+
+test("health reports username null when slskd is running with no Soulseek account", () => {
+  // The credential-less daemon: web host is up, but slskd never logged in
+  // because it was started without SLSKD_SLSK_USERNAME / SLSKD_SLSK_PASSWORD.
+  mockFetch({
+    "/health": () => new Response("Healthy", { status: 200 }),
+    "/api/v0/application": () =>
+      Response.json({ version: "0.25.1", server: { state: "Disconnected" }, user: { username: "" } }),
+  });
+  const c = new SlskdClient("http://localhost:5030", "k");
+  return c.health().then((h) => {
+    expect(h.username).toBeNull();
+    expect(h.connected).toBe(false);
+  });
+});
+
+// slskd drops and re-establishes its Soulseek connection on its own — the server
+// closes it every few hours and slskd is back within seconds. Any request made in
+// that window is rejected with 409 "server connection must be connected and logged
+// in". ensureSlskd only checks at command start, so a long search or a download
+// monitor loop can straddle a drop; the client rides it out.
+test("retries a 409 once slskd is back on the Soulseek network", async () => {
+  let deletes = 0;
+  let apps = 0;
+  mockFetch({
+    "DELETE /api/v0/transfers/downloads": () => {
+      deletes++;
+      return deletes === 1
+        ? new Response("server connection must be connected and logged in", { status: 409 })
+        : new Response(null, { status: 204 });
+    },
+    "/api/v0/application": () => {
+      apps++;
+      return Response.json({
+        version: "0.26.0",
+        user: { username: "thingsdoer" },
+        server: { state: apps === 1 ? "Disconnected" : "Connected, LoggedIn" },
+      });
+    },
+    "/health": () => new Response("Healthy", { status: 200 }),
+  });
+  const c = new SlskdClient("http://localhost:5030", "k", { sleep: async () => {} });
+  await c.cancel("alice", "tid-9");
+  expect(deletes).toBe(2);
+});
+
+test("throws the 409 when the Soulseek connection never comes back", async () => {
+  let deletes = 0;
+  mockFetch({
+    "DELETE /api/v0/transfers/downloads": () => {
+      deletes++;
+      return new Response("server connection must be connected and logged in", { status: 409 });
+    },
+    "/api/v0/application": () =>
+      Response.json({ version: "0.26.0", user: { username: "thingsdoer" }, server: { state: "Disconnected" } }),
+    "/health": () => new Response("Healthy", { status: 200 }),
+  });
+  const c = new SlskdClient("http://localhost:5030", "k", { sleep: async () => {}, reconnectAttempts: 2 });
+  await expect(c.cancel("alice", "tid-9")).rejects.toThrow("409");
+  expect(deletes).toBe(1);   // one attempt, then give up — no retry storm
+});

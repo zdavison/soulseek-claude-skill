@@ -180,3 +180,20 @@ test("unknown command fails with usage", async () => {
   const { d } = deps();
   await expect(runCli(["nope"], d)).rejects.toThrow("unknown command");
 });
+
+test("health reports a failed ensure as JSON instead of exiting", async () => {
+  // health is the diagnostic command: when slskd is up but stuck Disconnected,
+  // ensure() now rejects. Dying with exit 1 would leave the caller nothing to
+  // parse, so health reports the reason alongside whatever slskd still says.
+  const { d, out } = deps({
+    ensure: async () => { throw new Error("slskd is running at http://localhost:5030 but is not logged in to Soulseek"); },
+    client: fakeClient({
+      health: async () => ({ healthy: true, connected: false, version: "0.26.0", username: null, state: "Disconnected" }),
+    }),
+  });
+  await runCli(["health"], d);
+  expect(out[0]).toEqual({
+    healthy: true, connected: false, version: "0.26.0", username: null, state: "Disconnected",
+    error: "slskd is running at http://localhost:5030 but is not logged in to Soulseek",
+  });
+});

@@ -1,23 +1,36 @@
 import { test, expect, beforeEach } from "bun:test";
 import { ensureSlskd, resetEnsureSlskdForTests, type EnsureDeps } from "../src/ensure-slskd";
+import type { SlskdHealth } from "../src/types";
 
 beforeEach(() => resetEnsureSlskdForTests());
 
-function makeFetch(oks: boolean[]) {
+const DOWN: SlskdHealth = { healthy: false, connected: false, version: null, username: null, state: null };
+const UP: SlskdHealth = { healthy: true, connected: true, version: "0.26.0", username: "thingsdoer", state: "Connected, LoggedIn" };
+// The web host answers /health but slskd never logged in: no Soulseek account.
+const NO_ACCOUNT: SlskdHealth = { healthy: true, connected: false, version: "0.26.0", username: null, state: "Disconnected" };
+// Logged in once, currently reconnecting — this one resolves on its own.
+const RECONNECTING: SlskdHealth = { healthy: true, connected: false, version: "0.26.0", username: "thingsdoer", state: "Disconnected" };
+
+// Replays a script of probe results, repeating the last one forever.
+function makeProbe(script: SlskdHealth[]) {
   let i = 0;
-  return async () => {
-    const ok = oks[Math.min(i, oks.length - 1)];
-    i++;
-    return { ok } as Response;
-  };
+  return async () => script[Math.min(i++, script.length - 1)];
 }
+
+const CREDS = {
+  SLSKD_BASE_URL: "http://localhost:5030",
+  SLSKD_API_KEY: "abc123",
+  SLSKD_BINARY: "slskd",
+  SLSKD_SLSK_USERNAME: "thingsdoer",
+  SLSKD_SLSK_PASSWORD: "hunter2",
+};
 
 function deps(over: Partial<EnsureDeps> = {}) {
   const spawned: Array<{ cmd: string[]; env: Record<string, string>; unrefs: number }> = [];
   let t = 0;
   const base: EnsureDeps = {
-    env: { SLSKD_BASE_URL: "http://localhost:5030", SLSKD_API_KEY: "abc123", SLSKD_BINARY: "slskd" },
-    fetch: makeFetch([false]),
+    env: { ...CREDS },
+    probe: makeProbe([DOWN]),
     spawn: (cmd, env) => {
       const rec = { cmd, env, unrefs: 0 };
       spawned.push(rec);
@@ -31,14 +44,14 @@ function deps(over: Partial<EnsureDeps> = {}) {
   return { d: { ...base, ...over }, spawned };
 }
 
-test("returns without spawning when slskd is already healthy", async () => {
-  const { d, spawned } = deps({ fetch: makeFetch([true]) });
+test("returns without spawning when slskd is already connected", async () => {
+  const { d, spawned } = deps({ probe: makeProbe([UP]) });
   await ensureSlskd(d);
   expect(spawned.length).toBe(0);
 });
 
-test("spawns slskd with a role-formatted primary key, then resolves when healthy", async () => {
-  const { d, spawned } = deps({ fetch: makeFetch([false, true]) });
+test("spawns slskd with a role-formatted primary key, then resolves once logged in", async () => {
+  const { d, spawned } = deps({ probe: makeProbe([DOWN, UP]) });
   await ensureSlskd(d);
   expect(spawned.length).toBe(1);
   expect(spawned[0].cmd).toEqual(["slskd"]);
@@ -50,7 +63,7 @@ test("detaches (unref) the spawned slskd so the short-lived CLI can exit", async
   // referenced, bun won't exit after printing results — `search` prints its
   // JSON in ~8s, then hangs until an external timeout kills it. The launcher
   // must unref the child exactly once.
-  const { d, spawned } = deps({ fetch: makeFetch([false, true]) });
+  const { d, spawned } = deps({ probe: makeProbe([DOWN, UP]) });
   await ensureSlskd(d);
   expect(spawned.length).toBe(1);
   expect(spawned[0].unrefs).toBe(1);
@@ -58,8 +71,8 @@ test("detaches (unref) the spawned slskd so the short-lived CLI can exit", async
 
 test("spawns the binary chosen by resolveBinary (e.g. an auto-downloaded path)", async () => {
   const { d, spawned } = deps({
-    env: { SLSKD_BASE_URL: "http://localhost:5030", SLSKD_API_KEY: "abc123" },
-    fetch: makeFetch([false, true]),
+    env: { ...CREDS, SLSKD_BINARY: undefined as unknown as string },
+    probe: makeProbe([DOWN, UP]),
     resolveBinary: async () => "/home/u/.config/slskd/bin/slskd",
   });
   await ensureSlskd(d);
@@ -68,17 +81,48 @@ test("spawns the binary chosen by resolveBinary (e.g. an auto-downloaded path)",
 });
 
 test("memoizes: concurrent callers spawn slskd exactly once", async () => {
-  const { d, spawned } = deps({ fetch: makeFetch([false, true]) });
+  const { d, spawned } = deps({ probe: makeProbe([DOWN, UP]) });
   await Promise.all([ensureSlskd(d), ensureSlskd(d)]);
   expect(spawned.length).toBe(1);
 });
 
 test("throws when SLSKD_API_KEY is missing", async () => {
-  const { d } = deps({ env: { SLSKD_BASE_URL: "http://localhost:5030" }, fetch: makeFetch([false]) });
+  const { d } = deps({ env: { SLSKD_BASE_URL: "http://localhost:5030" } });
   await expect(ensureSlskd(d)).rejects.toThrow("SLSKD_API_KEY");
 });
 
-test("rejects when slskd never becomes healthy", async () => {
-  const { d } = deps({ fetch: makeFetch([false]) });
-  await expect(ensureSlskd(d)).rejects.toThrow("did not become healthy");
+test("throws before spawning when the Soulseek username is missing", async () => {
+  // A slskd launched without an account answers /health forever and never logs
+  // in, so refuse to start one rather than leave a stuck daemon on the port.
+  const { d, spawned } = deps({ env: { ...CREDS, SLSKD_SLSK_USERNAME: undefined as unknown as string } });
+  await expect(ensureSlskd(d)).rejects.toThrow("SLSKD_SLSK_USERNAME");
+  expect(spawned.length).toBe(0);
+});
+
+test("throws before spawning when the Soulseek password is missing", async () => {
+  const { d, spawned } = deps({ env: { ...CREDS, SLSKD_SLSK_PASSWORD: undefined as unknown as string } });
+  await expect(ensureSlskd(d)).rejects.toThrow("SLSKD_SLSK_PASSWORD");
+  expect(spawned.length).toBe(0);
+});
+
+test("keeps waiting while slskd is healthy but not yet logged in", async () => {
+  // The bug this fixes: readiness used to be GET /health, which the web host
+  // answers before the Soulseek login completes. ensure() returned early and
+  // the next search got 409 "server connection must be connected and logged in".
+  const { d } = deps({ probe: makeProbe([DOWN, RECONNECTING, RECONNECTING, UP]) });
+  await ensureSlskd(d);   // resolves only on the UP probe; no throw
+});
+
+test("rejects with the raw server state when the login never completes", async () => {
+  const { d } = deps({ probe: makeProbe([DOWN, RECONNECTING]) });
+  await expect(ensureSlskd(d)).rejects.toThrow(/Disconnected/);
+});
+
+test("reports a running slskd that has no Soulseek account, without spawning another", async () => {
+  // The stuck-daemon case: an earlier task started slskd without credentials.
+  // Its /health answers, so the launcher must not assume it is usable — and it
+  // cannot fix it either, because that process owns the port.
+  const { d, spawned } = deps({ probe: makeProbe([NO_ACCOUNT]) });
+  await expect(ensureSlskd(d)).rejects.toThrow(/not logged in to Soulseek/);
+  expect(spawned.length).toBe(0);
 });

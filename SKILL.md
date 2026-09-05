@@ -44,11 +44,22 @@ candidates[8]{username  filename  size  format  bitRate  reason}:
 
 ## Preflight
 
-1. Run `$SS health`. If it errors or `.connected` is `false`, slskd is not on the
-   Soulseek network yet — wait a few seconds and retry once. If it stays
-   disconnected, report the raw output and stop; do not proceed to search.
-   (Creds come from the environment: `SLSKD_SLSK_USERNAME`, `SLSKD_SLSK_PASSWORD`,
-   `SLSKD_API_KEY`. If `SLSKD_API_KEY` is unset the CLI fails fast — surface that.)
+1. Run `$SS health`. Every command already waits up to 60s for slskd to log in to
+   the Soulseek network, so a `.connected` of `false` is a settled answer — do not
+   retry, and do not proceed to search. Report the `.error` field verbatim and stop.
+
+   The three failures it reports:
+
+   - `SLSKD_API_KEY is required` — the CLI never talked to slskd.
+   - `SLSKD_SLSK_USERNAME` / `SLSKD_SLSK_PASSWORD is required` — the launcher refuses
+     to start an account-less slskd, because it would hold the port and never connect.
+   - `slskd is running at <url> but is not logged in to Soulseek and has no account` —
+     an earlier task already started one without credentials. It must be stopped by
+     hand; this CLI cannot replace a process it does not own.
+
+   All three come from the environment (`SLSKD_API_KEY`, `SLSKD_SLSK_USERNAME`,
+   `SLSKD_SLSK_PASSWORD`). One Soulseek account supports one client: a second slskd
+   logging in as the same user evicts the first.
 
 ## Workflow (per requested track)
 
