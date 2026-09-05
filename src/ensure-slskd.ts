@@ -71,7 +71,7 @@ async function launch(d: EnsureDeps): Promise<void> {
   // Something already owns the port. We cannot restart it, so either wait for
   // its login or explain why waiting is pointless.
   if (first.healthy) {
-    if (!first.username) throw noAccountError(baseUrl, first);
+    if (!first.reconnecting) throw gaveUpError(baseUrl, first);
     return waitForLogin(d, baseUrl);
   }
 
@@ -95,9 +95,9 @@ async function launch(d: EnsureDeps): Promise<void> {
   return waitForLogin(d, baseUrl);
 }
 
-// Polls until slskd reports Connected+LoggedIn. Deliberately does NOT fail fast
-// on an empty username here: a slskd that is still starting reports no account
-// for a moment before its login lands.
+// Polls until slskd reports Connected+LoggedIn. Deliberately does NOT apply the
+// gave-up check here: a slskd that is still starting reports "not connecting"
+// for a moment before its first login attempt begins.
 async function waitForLogin(d: EnsureDeps, baseUrl: string): Promise<void> {
   const deadline = d.now() + READY_TIMEOUT_MS;
   let last: SlskdHealth | null = null;
@@ -112,11 +112,15 @@ async function waitForLogin(d: EnsureDeps, baseUrl: string): Promise<void> {
   );
 }
 
-function noAccountError(baseUrl: string, h: SlskdHealth): Error {
+// slskd abandons the connection for good after the Soulseek server kicks it —
+// "another client logged in using the same username" — and then sits there
+// disconnected, not connecting, no reconnect pending. Waiting is pointless and
+// this process cannot restart it either, since that one owns the port.
+function gaveUpError(baseUrl: string, h: SlskdHealth): Error {
   return new Error(
-    `slskd is running at ${baseUrl} but is not logged in to Soulseek and has no account ` +
-    `(${describe(baseUrl, h)}). It was started without SLSKD_SLSK_USERNAME / SLSKD_SLSK_PASSWORD ` +
-    `and will never connect. Stop that process and let it be relaunched with credentials.`,
+    `slskd at ${baseUrl} is disconnected from Soulseek and has stopped trying to reconnect ` +
+    `(${describe(baseUrl, h)}). It gives up permanently once another client logs in with the ` +
+    `same Soulseek account. Restart slskd, and make sure nothing else uses that account.`,
   );
 }
 
@@ -129,7 +133,7 @@ async function probeQuietly(d: EnsureDeps, baseUrl: string): Promise<SlskdHealth
   try {
     return await d.probe(baseUrl);
   } catch {
-    return { healthy: false, connected: false, version: null, username: null, state: null };
+    return { healthy: false, connected: false, reconnecting: false, version: null, username: null, state: null };
   }
 }
 

@@ -53,9 +53,10 @@ candidates[8]{username  filename  size  format  bitRate  reason}:
    - `SLSKD_API_KEY is required` — the CLI never talked to slskd.
    - `SLSKD_SLSK_USERNAME` / `SLSKD_SLSK_PASSWORD is required` — the launcher refuses
      to start an account-less slskd, because it would hold the port and never connect.
-   - `slskd is running at <url> but is not logged in to Soulseek and has no account` —
-     an earlier task already started one without credentials. It must be stopped by
-     hand; this CLI cannot replace a process it does not own.
+   - `slskd at <url> is disconnected from Soulseek and has stopped trying to reconnect` —
+     slskd gives up for good once another client logs in with the same Soulseek
+     account. It must be restarted by hand; this CLI cannot replace a process it
+     does not own.
 
    All three come from the environment (`SLSKD_API_KEY`, `SLSKD_SLSK_USERNAME`,
    `SLSKD_SLSK_PASSWORD`). One Soulseek account supports one client: a second slskd

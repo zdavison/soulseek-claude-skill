@@ -4,12 +4,13 @@ import type { SlskdHealth } from "../src/types";
 
 beforeEach(() => resetEnsureSlskdForTests());
 
-const DOWN: SlskdHealth = { healthy: false, connected: false, version: null, username: null, state: null };
-const UP: SlskdHealth = { healthy: true, connected: true, version: "0.26.0", username: "thingsdoer", state: "Connected, LoggedIn" };
-// The web host answers /health but slskd never logged in: no Soulseek account.
-const NO_ACCOUNT: SlskdHealth = { healthy: true, connected: false, version: "0.26.0", username: null, state: "Disconnected" };
-// Logged in once, currently reconnecting — this one resolves on its own.
-const RECONNECTING: SlskdHealth = { healthy: true, connected: false, version: "0.26.0", username: "thingsdoer", state: "Disconnected" };
+const DOWN: SlskdHealth = { healthy: false, connected: false, reconnecting: false, version: null, username: null, state: null };
+const UP: SlskdHealth = { healthy: true, connected: true, reconnecting: false, version: "0.26.0", username: "thingsdoer", state: "Connected, LoggedIn" };
+// Working its way back — this one resolves on its own. Note username is null:
+// slskd reports no account whenever it is not logged in, credentials or not.
+const RECONNECTING: SlskdHealth = { healthy: true, connected: false, reconnecting: true, version: "0.26.0", username: null, state: "Disconnected" };
+// Disconnected and not even trying: slskd gave up. Only a restart revives it.
+const GAVE_UP: SlskdHealth = { healthy: true, connected: false, reconnecting: false, version: "0.26.0", username: null, state: "Disconnected" };
 
 // Replays a script of probe results, repeating the last one forever.
 function makeProbe(script: SlskdHealth[]) {
@@ -118,11 +119,19 @@ test("rejects with the raw server state when the login never completes", async (
   await expect(ensureSlskd(d)).rejects.toThrow(/Disconnected/);
 });
 
-test("reports a running slskd that has no Soulseek account, without spawning another", async () => {
-  // The stuck-daemon case: an earlier task started slskd without credentials.
-  // Its /health answers, so the launcher must not assume it is usable — and it
-  // cannot fix it either, because that process owns the port.
-  const { d, spawned } = deps({ probe: makeProbe([NO_ACCOUNT]) });
-  await expect(ensureSlskd(d)).rejects.toThrow(/not logged in to Soulseek/);
+test("reports a running slskd that has given up reconnecting, without spawning another", async () => {
+  // slskd stops retrying for good after "another client logged in using the same
+  // username" — observed dead for three weeks in the multica runner. Waiting out
+  // the 60s timeout tells the caller nothing, and the launcher cannot restart it
+  // either, because that process owns the port.
+  const { d, spawned } = deps({ probe: makeProbe([GAVE_UP]) });
+  await expect(ensureSlskd(d)).rejects.toThrow(/stopped trying to reconnect/);
   expect(spawned.length).toBe(0);
+});
+
+test("does not mistake a reconnecting slskd for one that gave up", async () => {
+  // Both report username null. Only `reconnecting` separates them, and treating
+  // a transient drop as terminal would fail a task that was about to recover.
+  const { d } = deps({ probe: makeProbe([RECONNECTING, RECONNECTING, UP]) });
+  await ensureSlskd(d);
 });

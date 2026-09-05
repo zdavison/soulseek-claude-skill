@@ -85,7 +85,7 @@ export class SlskdClient {
       const h = await fetch(`${this.baseUrl}/health`);
       healthy = h.ok;
     } catch { healthy = false; }
-    const down = { healthy, connected: false, version: null, username: null, state: null };
+    const down = { healthy, connected: false, reconnecting: false, version: null, username: null, state: null };
     try {
       // retryOnDisconnect=false: this IS the connectivity probe, so it must not
       // recurse back into waitForReconnect.
@@ -93,9 +93,11 @@ export class SlskdClient {
       if (!a.ok) return down;
       const body: any = await a.json();
       const state: string = body?.server?.state ?? "";
+      const srv = body?.server ?? {};
       return {
         healthy,
         connected: /connected/i.test(state) && !/disconnected/i.test(state),
+        reconnecting: !!(srv.isConnecting || srv.isTransitioning || body?.pendingReconnect),
         version: body?.version ?? null,
         username: body?.user?.username || null,
         state: state || null,

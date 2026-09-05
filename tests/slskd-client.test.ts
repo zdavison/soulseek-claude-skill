@@ -206,3 +206,39 @@ test("throws the 409 when the Soulseek connection never comes back", async () =>
   await expect(c.cancel("alice", "tid-9")).rejects.toThrow("409");
   expect(deletes).toBe(1);   // one attempt, then give up — no retry storm
 });
+
+test("health reports reconnecting:false when slskd has given up on the connection", () => {
+  // slskd stops retrying after "another client logged in using the same username"
+  // and sits there: disconnected, not connecting, no reconnect pending. Only a
+  // restart revives it, so this state must be distinguishable from a transient drop.
+  mockFetch({
+    "/health": () => new Response("Healthy", { status: 200 }),
+    "/api/v0/application": () =>
+      Response.json({
+        version: "0.26.0",
+        user: { username: null },
+        server: { state: "Disconnected", isConnecting: false, isTransitioning: false },
+        pendingReconnect: false,
+      }),
+  });
+  const c = new SlskdClient("http://localhost:5030", "k");
+  return c.health().then((h) => {
+    expect(h.connected).toBe(false);
+    expect(h.reconnecting).toBe(false);
+  });
+});
+
+test("health reports reconnecting:true while slskd is working its way back", () => {
+  mockFetch({
+    "/health": () => new Response("Healthy", { status: 200 }),
+    "/api/v0/application": () =>
+      Response.json({
+        version: "0.26.0",
+        user: { username: null },
+        server: { state: "Disconnected", isConnecting: true, isTransitioning: false },
+        pendingReconnect: true,
+      }),
+  });
+  const c = new SlskdClient("http://localhost:5030", "k");
+  return c.health().then((h) => expect(h.reconnecting).toBe(true));
+});

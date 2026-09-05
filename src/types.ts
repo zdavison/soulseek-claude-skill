@@ -72,7 +72,14 @@ export interface TransferStatus {
 export interface SlskdHealth {
   healthy: boolean;
   connected: boolean;
+  // slskd is working its way back: connecting, transitioning, or with a
+  // reconnect pending. When this is false and `connected` is false, slskd has
+  // stopped trying — it does that permanently after being kicked by another
+  // client on the same account — and only a restart revives it.
+  reconnecting: boolean;
   version: string | null;
+  // The account slskd is logged in as. null whenever it is not logged in, so it
+  // says nothing about whether credentials were supplied.
   username: string | null;
   state: string | null;   // raw slskd server.state, for diagnostics
 }
