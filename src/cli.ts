@@ -11,16 +11,17 @@
 // message to stderr + non-zero exit on failure. `download` reads its candidate as
 // JSON on stdin (Soulseek filenames contain backslashes/spaces/unicode — piping the
 // object avoids all shell-quoting hazards).
-import { SlskdClient } from "./slskd-client";
+import { SlskdClient, normalizePhase } from "./slskd-client";
 import { pickBest } from "./pick-best";
 import { ensureSlskd } from "./ensure-slskd";
 import { toon } from "./toon";
+import { aggregateAlbumStatus, inFolder, pickAlbums } from "./album";
 import type { Policy } from "./types";
 
 // The slskd surface the CLI needs — mirrors the client, injectable for tests.
 export type ClientLike = Pick<
   SlskdClient,
-  "health" | "searchAndCollect" | "enqueue" | "transferStatus" | "cancel"
+  "health" | "searchAndCollect" | "enqueue" | "transferStatus" | "cancel" | "enqueueMany" | "listDownloads"
 >;
 
 export interface CliDeps {
@@ -97,6 +98,59 @@ export async function runCli(argv: string[], d: CliDeps): Promise<void> {
       return;
     }
 
+    // Album / EP search: group results by (peer, folder) and rank folders as
+    // whole-album candidates. Prints { candidates: [...] } best-first; each
+    // carries the `files` list album-download needs.
+    case "album-search": {
+      if (!a.artist || !a.album) d.fail("--artist and --album are required");
+      const policy: Policy = (a.policy as Policy) ?? "lossless-first";
+      await d.ensure();
+      const responses = await d.client.searchAndCollect(`${a.artist} ${a.album}`, { minResponses: 10, timeoutMs: 10000 });
+      d.write({ candidates: pickAlbums(responses, { artist: a.artist, album: a.album }, policy) });
+      return;
+    }
+
+    // Enqueue every file of a chosen album candidate in one slskd request.
+    // Reads { username, folder, files: [{filename, size}] } from stdin.
+    case "album-download": {
+      const text = await d.readStdin();
+      if (!text.trim()) d.fail('album-download reads {"username","folder","files"} JSON on stdin');
+      let c: any;
+      try { c = JSON.parse(text); } catch { d.fail("stdin is not valid JSON"); }
+      const filesOk = Array.isArray(c.files) && c.files.length > 0 &&
+        c.files.every((f: any) => f && typeof f.filename === "string" && typeof f.size === "number");
+      if (!c.username || !c.folder || !filesOk) {
+        d.fail('stdin must be {"username","folder","files":[{"filename","size"}]} (e.g. candidates[0] from album-search)');
+      }
+      await d.ensure();
+      const files = c.files.map((f: any) => ({ filename: f.filename, size: f.size }));
+      const registered = await d.client.enqueueMany(c.username, files);
+      d.write({ username: c.username, folder: c.folder, enqueued: files.length, registered });
+      return;
+    }
+
+    // Poll an album download: one aggregate phase plus per-state counts and bytes.
+    case "album-status": {
+      if (!a.username || !a.folder) d.fail("--username and --folder are required");
+      await d.ensure();
+      const st = aggregateAlbumStatus(a.username, a.folder, await d.client.listDownloads(a.username));
+      if (st.total === 0) d.fail(`no transfers found for ${a.username} under ${a.folder}`);
+      d.write(st);
+      return;
+    }
+
+    // Cancel + remove every unfinished transfer in an album folder (succeeded
+    // files are left alone) before falling back to the next candidate.
+    case "album-cancel": {
+      if (!a.username || !a.folder) d.fail("--username and --folder are required");
+      await d.ensure();
+      const pending = (await d.client.listDownloads(a.username))
+        .filter((e) => inFolder(e.filename, a.folder) && normalizePhase(e.state) !== "succeeded");
+      for (const e of pending) await d.client.cancel(a.username, e.id, true);
+      d.write({ cancelled: pending.length });
+      return;
+    }
+
     // Presentation-only: render JSON from stdin as a compact TOON table for the
     // model to read. Pure formatting — no slskd, so no ensure(). The CLI still
     // emits JSON everywhere else; this is the last-moment view conversion.
@@ -126,6 +180,10 @@ export async function runCli(argv: string[], d: CliDeps): Promise<void> {
         "  download   (reads {username,filename,size} JSON on stdin)\n" +
         "  status   --username <u> --transferId <id>\n" +
         "  cancel   --username <u> --transferId <id>\n" +
+        "  album-search   --artist <a> --album <b> [--policy lossless-first|lossless-only|best-available]\n" +
+        "  album-download   (reads an album-search candidate {username,folder,files} JSON on stdin)\n" +
+        "  album-status   --username <u> --folder <f>\n" +
+        "  album-cancel   --username <u> --folder <f>\n" +
         "  toon     (reads JSON on stdin, prints a compact TOON table for reading)\n" +
         (cmd ? `unknown command: ${cmd}` : ""),
       );

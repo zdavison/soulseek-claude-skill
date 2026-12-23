@@ -1,4 +1,4 @@
-import type { SlskdHealth, SlskdSearchResponse, TransferPhase, TransferStatus } from "./types";
+import type { AlbumFile, DownloadEntry, SlskdHealth, SlskdSearchResponse, TransferPhase, TransferStatus } from "./types";
 
 export function normalizePhase(rawState: string): TransferPhase {
   const s = rawState.toLowerCase();
@@ -198,6 +198,47 @@ export class SlskdClient {
       percentComplete: size > 0 ? Math.round((bytes / size) * 100) : 0,
       averageSpeed: t.averageSpeed ?? 0,
     };
+  }
+
+  // Every download slskd tracks for `username`, flattened across directories.
+  async listDownloads(username: string): Promise<DownloadEntry[]> {
+    const res = await this.req(`/api/v0/transfers/downloads/${encodeURIComponent(username)}`);
+    if (!res.ok) return [];
+    const body: any = await res.json();
+    return (body?.directories ?? []).flatMap((d: any) => d.files ?? []).map((t: any) => ({
+      id: t.id,
+      filename: t.filename,
+      size: t.size ?? 0,
+      state: t.state ?? "",
+      bytesTransferred: t.bytesTransferred ?? t.bytesReceived ?? 0,
+      averageSpeed: t.averageSpeed ?? 0,
+    }));
+  }
+
+  /**
+   * Enqueues several files from one peer in a single request (an album folder).
+   * Returns how many of them slskd lists as non-terminal transfers afterwards,
+   * retrying briefly because slskd registers them asynchronously.
+   */
+  async enqueueMany(username: string, files: AlbumFile[]): Promise<number> {
+    await this.req(`/api/v0/transfers/downloads/${encodeURIComponent(username)}`, {
+      method: "POST",
+      body: JSON.stringify(files.map((f) => ({ filename: f.filename, size: f.size }))),
+    });
+    const wanted = new Set(files.map((f) => `${f.filename}\u0000${f.size}`));
+    let registered = 0;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await sleep(500);
+      const seen = new Set(
+        (await this.listDownloads(username))
+          .filter((e) => normalizePhase(e.state) !== "failed" && normalizePhase(e.state) !== "succeeded")
+          .map((e) => `${e.filename}\u0000${e.size}`)
+          .filter((k) => wanted.has(k)),
+      );
+      registered = seen.size;
+      if (registered >= wanted.size) break;
+    }
+    return registered;
   }
 
   async cancel(username: string, id: string, remove = true): Promise<void> {

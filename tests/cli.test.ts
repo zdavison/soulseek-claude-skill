@@ -197,3 +197,96 @@ test("health reports a failed ensure as JSON instead of exiting", async () => {
     error: "slskd is running at http://localhost:5030 but is not logged in to Soulseek",
   });
 });
+
+// ---- albums ----------------------------------------------------------------
+
+const ALBUM = "Music\\Artist\\Album";
+function albumClient(over: any = {}): ClientLike {
+  return fakeClient({
+    searchAndCollect: async () => [
+      { username: "alice", hasFreeUploadSlot: true, queueLength: 0, uploadSpeed: 500000, files: [
+        { filename: `${ALBUM}\\01 - A.flac`, size: 27000000, length: 240 },
+        { filename: `${ALBUM}\\02 - B.flac`, size: 27000000, length: 240 },
+        { filename: `${ALBUM}\\cover.jpg`, size: 100000 },
+      ]},
+      { username: "bob", hasFreeUploadSlot: true, queueLength: 0, uploadSpeed: 500000, files: [
+        { filename: `${ALBUM}\\01 - A.mp3`, size: 9600000, bitRate: 320, length: 240 },
+        { filename: `${ALBUM}\\02 - B.mp3`, size: 9600000, bitRate: 320, length: 240 },
+      ]},
+    ],
+    ...over,
+  });
+}
+
+test("album-search searches artist+album and returns ranked folder candidates", async () => {
+  let query = "";
+  const { d, out } = deps({ client: albumClient({
+    searchAndCollect: async (q: string) => { query = q; return albumClient().searchAndCollect(q); },
+  }) });
+  await runCli(["album-search", "--artist", "Artist", "--album", "Album"], d);
+  expect(query).toBe("Artist Album");
+  const c = (out[0] as any).candidates;
+  expect(c[0]).toMatchObject({ username: "alice", folder: ALBUM, fileCount: 3, audioCount: 2, format: "flac" });
+  expect(c[1].username).toBe("bob");
+});
+
+test("album-search honours lossless-only", async () => {
+  const { d, out } = deps({ client: albumClient() });
+  await runCli(["album-search", "--artist", "Artist", "--album", "Album", "--policy", "lossless-only"], d);
+  expect((out[0] as any).candidates.map((c: any) => c.username)).toEqual(["alice"]);
+});
+
+test("album-search requires --artist and --album", async () => {
+  const { d } = deps();
+  await expect(runCli(["album-search", "--artist", "x"], d)).rejects.toThrow("--album");
+});
+
+test("album-download enqueues every file of the candidate in one request", async () => {
+  const calls: any[] = [];
+  const { d: sd, out: sout } = deps({ client: albumClient() });
+  await runCli(["album-search", "--artist", "Artist", "--album", "Album"], sd);
+  const cand = (sout[0] as any).candidates[0];
+  const { d, out } = deps({
+    readStdin: async () => JSON.stringify(cand),
+    client: albumClient({ enqueueMany: async (...args: any[]) => { calls.push(args); return 3; } }),
+  });
+  await runCli(["album-download"], d);
+  expect(calls).toHaveLength(1);
+  expect(calls[0][0]).toBe("alice");
+  expect(calls[0][1].map((f: any) => f.filename)).toEqual(cand.files.map((f: any) => f.filename));
+  expect(out[0]).toEqual({ username: "alice", folder: ALBUM, enqueued: 3, registered: 3 });
+});
+
+test("album-download rejects a candidate without files", async () => {
+  const { d } = deps({ readStdin: async () => JSON.stringify({ username: "a", folder: "f", files: [] }) });
+  await expect(runCli(["album-download"], d)).rejects.toThrow("files");
+});
+
+test("album-status aggregates the folder's transfers", async () => {
+  const { d, out } = deps({ client: albumClient({ listDownloads: async () => [
+    { id: "1", filename: `${ALBUM}\\01 - A.flac`, size: 100, state: "Completed, Succeeded", bytesTransferred: 100, averageSpeed: 0 },
+    { id: "2", filename: `${ALBUM}\\02 - B.flac`, size: 100, state: "Completed, Errored", bytesTransferred: 10, averageSpeed: 0 },
+  ] }) });
+  await runCli(["album-status", "--username", "alice", "--folder", ALBUM], d);
+  expect(out[0]).toMatchObject({ phase: "partial", total: 2, succeeded: 1, failed: 1 });
+});
+
+test("album-status fails when nothing is tracked for the folder", async () => {
+  const { d } = deps({ client: albumClient({ listDownloads: async () => [] }) });
+  await expect(runCli(["album-status", "--username", "alice", "--folder", ALBUM], d)).rejects.toThrow("no transfers");
+});
+
+test("album-cancel cancels+removes unfinished transfers in the folder only", async () => {
+  const cancelled: any[] = [];
+  const { d, out } = deps({ client: albumClient({
+    listDownloads: async () => [
+      { id: "done", filename: `${ALBUM}\\01.flac`, size: 1, state: "Completed, Succeeded", bytesTransferred: 1, averageSpeed: 0 },
+      { id: "q", filename: `${ALBUM}\\02.flac`, size: 1, state: "Queued, Remotely", bytesTransferred: 0, averageSpeed: 0 },
+      { id: "other", filename: "Music\\Else\\x.flac", size: 1, state: "Queued, Remotely", bytesTransferred: 0, averageSpeed: 0 },
+    ],
+    cancel: async (...args: any[]) => { cancelled.push(args); },
+  }) });
+  await runCli(["album-cancel", "--username", "alice", "--folder", ALBUM], d);
+  expect(cancelled).toEqual([["alice", "q", true]]);
+  expect(out[0]).toEqual({ cancelled: 1 });
+});
