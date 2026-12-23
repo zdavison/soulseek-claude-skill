@@ -83,3 +83,59 @@ export interface SlskdHealth {
   username: string | null;
   state: string | null;   // raw slskd server.state, for diagnostics
 }
+
+// ---- Albums / EPs ---------------------------------------------------------
+
+// A file to enqueue as part of an album folder (the download contract).
+export interface AlbumFile {
+  filename: string;
+  size: number;
+}
+
+// The emitted album (folder) candidate. username/folder/files are the
+// album-download contract (read back on stdin); the rest explains the pick.
+// `files` holds every file that will be fetched: audio plus cover art and
+// .cue/.log — other non-audio clutter (.nfo, .m3u, ...) is left out.
+export interface AlbumCandidate {
+  username: string;
+  folder: string;        // full remote directory, as slskd reports it
+  fileCount: number;     // files that will be downloaded (audio + extras)
+  audioCount: number;
+  format: Format | "mixed";
+  totalSize: number;     // bytes across `files`
+  reason: string;
+  files: AlbumFile[];
+}
+
+// One entry from slskd's per-user downloads list, normalized.
+export interface DownloadEntry {
+  id: string;
+  filename: string;
+  size: number;
+  state: string;
+  bytesTransferred: number;
+  averageSpeed: number;
+}
+
+// Aggregate status of every transfer under an album folder.
+//   queued      — nothing has started yet
+//   in_progress — at least one file is moving or done, and some are not finished
+//   succeeded   — every file succeeded
+//   failed      — every file finished and none succeeded
+//   partial     — every file finished, some succeeded and some failed
+export type AlbumPhase = TransferPhase | "partial";
+export interface AlbumStatus {
+  username: string;
+  folder: string;
+  phase: AlbumPhase;
+  total: number;
+  succeeded: number;
+  failed: number;
+  inProgress: number;
+  queued: number;
+  size: number;
+  bytesTransferred: number;
+  percentComplete: number;
+  averageSpeed: number;      // sum over files currently in progress
+  failedFiles: string[];     // basenames, for reporting
+}
