@@ -1,6 +1,6 @@
 import type { Candidate, Format, Policy, RankedCandidate, SlskdFile, SlskdSearchResponse } from "./types";
 
-const LOSSLESS: ReadonlySet<Format> = new Set(["flac", "wav", "alac", "ape"]);
+export const LOSSLESS: ReadonlySet<Format> = new Set(["flac", "wav", "alac", "ape"]);
 
 // Cap on emitted candidates: the top N after ranking. Keeps the context the model
 // reads small while leaving enough depth for the fallback loop.
@@ -26,18 +26,18 @@ export function classifyFormat(filename: string): Format {
 }
 
 // Implied bitrate in kbps from size+length, or null if not computable.
-function impliedKbps(file: SlskdFile): number | null {
+export function impliedKbps(file: SlskdFile): number | null {
   if (!file.length || file.length <= 0 || !file.size || file.size <= 0) return null;
   return (file.size * 8) / file.length / 1000;
 }
 
 // Effective mp3/lossy bitrate for tiering: declared, else implied, else null.
-function lossyKbps(file: SlskdFile): number | null {
+export function lossyKbps(file: SlskdFile): number | null {
   if (file.bitRate && file.bitRate > 0) return file.bitRate;
   return impliedKbps(file);
 }
 
-function tierScore(format: Format, file: SlskdFile): number {
+export function tierScore(format: Format, file: SlskdFile): number {
   if (LOSSLESS.has(format)) return 1000;
   const br = lossyKbps(file);
   if (format === "mp3" || format === "aac" || format === "ogg") {
@@ -51,6 +51,21 @@ function tierScore(format: Format, file: SlskdFile): number {
   return 100;
 }
 
+// Score penalty for a soft-suspect lossless file (kept, but ranked down).
+export const SUSPECT_FAKE_PENALTY = 400;
+
+// Fake-lossless sanity check for a file already classified as lossless:
+// "fake" (below the hard floor -> drop), "suspect" (below the soft floor ->
+// penalize), "ok", or "unknown" when size/length can't imply a bitrate.
+export type LosslessVerdict = "ok" | "suspect" | "fake" | "unknown";
+export function losslessSanity(file: SlskdFile): { verdict: LosslessVerdict; kbps: number | null } {
+  const kbps = impliedKbps(file);
+  if (kbps === null) return { verdict: "unknown", kbps };
+  if (kbps < LOSSLESS_HARD_FLOOR_KBPS) return { verdict: "fake", kbps };
+  if (kbps < LOSSLESS_SOFT_FLOOR_KBPS) return { verdict: "suspect", kbps };
+  return { verdict: "ok", kbps };
+}
+
 interface Evaluated { candidate: RankedCandidate; drop: boolean; }
 
 function evaluate(file: SlskdFile, r: SlskdSearchResponse): Evaluated {
@@ -62,18 +77,18 @@ function evaluate(file: SlskdFile, r: SlskdSearchResponse): Evaluated {
   const notes: string[] = [`${format}${lossless ? " (lossless)" : ""}`];
 
   if (lossless) {
-    const kbps = impliedKbps(file);
-    if (kbps === null) {
+    const { verdict, kbps } = losslessSanity(file);
+    if (verdict === "unknown") {
       notes.push("size/length unknown — sanity check abstained");
-    } else if (kbps < LOSSLESS_HARD_FLOOR_KBPS) {
+    } else if (verdict === "fake") {
       drop = true;
-      notes.push(`implied ${Math.round(kbps)}kbps — fake lossless, dropped`);
-    } else if (kbps < LOSSLESS_SOFT_FLOOR_KBPS) {
+      notes.push(`implied ${Math.round(kbps!)}kbps — fake lossless, dropped`);
+    } else if (verdict === "suspect") {
       suspectFake = true;
-      score -= 400;
-      notes.push(`implied ${Math.round(kbps)}kbps — suspiciously low, penalized`);
+      score -= SUSPECT_FAKE_PENALTY;
+      notes.push(`implied ${Math.round(kbps!)}kbps — suspiciously low, penalized`);
     } else {
-      notes.push(`implied ${Math.round(kbps)}kbps — plausible`);
+      notes.push(`implied ${Math.round(kbps!)}kbps — plausible`);
     }
   } else {
     const br = lossyKbps(file);

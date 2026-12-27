@@ -57,7 +57,7 @@ test("searchAndCollect creates search, polls, returns responses", async () => {
     "/api/v0/searches": () => Response.json({ id: "abc" }),
   });
   const c = new SlskdClient("http://localhost:5030", "k");
-  const out = await c.searchAndCollect("query", { timeoutMs: 2000, minResponses: 1, pollMs: 1 });
+  const out = await c.searchAndCollect("query", { timeoutMs: 2000, pollMs: 1 });
   expect(out).toHaveLength(1);
   expect(out[0].username).toBe("u");
 });
@@ -241,4 +241,19 @@ test("health reports reconnecting:true while slskd is working its way back", () 
   });
   const c = new SlskdClient("http://localhost:5030", "k");
   return c.health().then((h) => expect(h.reconnecting).toBe(true));
+});
+
+test("listDownloads flattens directories into normalized entries", async () => {
+  mockFetch({
+    "GET /api/v0/transfers/downloads/peer": () => Response.json({ username: "peer", directories: [
+      { directory: "A", files: [{ id: "1", filename: "A\\1.flac", size: 10, state: "InProgress", bytesTransferred: 4, averageSpeed: 2 }] },
+      { directory: "A\\CD2", files: [{ id: "2", filename: "A\\CD2\\2.flac", size: 20, state: "Queued", bytesReceived: 0 }] },
+    ]}),
+  });
+  const c = new SlskdClient("http://localhost:5030", "k");
+  const out = await c.listDownloads("peer");
+  expect(out).toEqual([
+    { id: "1", filename: "A\\1.flac", size: 10, state: "InProgress", bytesTransferred: 4, averageSpeed: 2, batchId: null, requestedAt: null },
+    { id: "2", filename: "A\\CD2\\2.flac", size: 20, state: "Queued", bytesTransferred: 0, averageSpeed: 0, batchId: null, requestedAt: null },
+  ]);
 });

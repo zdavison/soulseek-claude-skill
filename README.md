@@ -50,6 +50,7 @@ Ask Claude things like:
 - "grab the FLAC of Radiohead – Weird Fishes via soulseek"
 - "download <song>, lossless only"
 - "get me the highest quality <track>"
+- "download the album In Rainbows by Radiohead in FLAC"
 
 Claude follows `SKILL.md`, which drives the CLI over Bash. You can also run it directly:
 
@@ -60,10 +61,19 @@ $SS search --query "Radiohead Weird Fishes" --policy lossless-first > /tmp/ss.js
 jq -c '.candidates[0] | {username, filename, size}' /tmp/ss.json | $SS download
 $SS status --username "<username>" --transferId "<transferId>"
 $SS cancel --username "<username>" --transferId "<transferId>"
+
+# Albums / EPs
+$SS album-search --artist "Radiohead" --album "In Rainbows" > /tmp/ssa.json
+jq -c '.candidates[0]' /tmp/ssa.json | $SS album-download
+$SS album-status --username "<username>" --folder "<folder>"
+$SS album-cancel --username "<username>" --folder "<folder>"
 ```
 
 Each command prints one line of JSON to stdout. `download` reads the chosen candidate
 (`{username, filename, size}`) as JSON on stdin. Downloads land under `~/Music/soulseek/`.
+Each `album-download` saves into a new folder, `<album folder> [<id>]`, so a fallback never
+mixes two peers' copies. `album-cancel` deletes no files; it lists the abandoned folders in
+`leftovers`. Album downloads need slskd 0.26.0 or newer (the pinned release).
 
 ## Development
 
@@ -74,7 +84,9 @@ bun run typecheck # tsc --noEmit
 
 ## Architecture
 
-- `src/cli.ts` — the CLI: `health | search | download | status | cancel` (the skill's only entrypoint)
+- `src/cli.ts` — the CLI: `health | search | download | status | cancel | album-search | album-download | album-status | album-cancel | toon` (the skill's only entrypoint)
+- `src/album.ts` — album/EP folder grouping, ranking and transfer-status aggregation
+- `src/album-attempt.ts` — gives each album download its own local folder
 - `src/slskd-client.ts` — typed slskd REST client
 - `src/ensure-slskd.ts` — lazy-launch slskd before the first call that needs it
 - `src/slskd-binary.ts` — resolve the slskd binary for native launch (PATH first, else auto-download the pinned release)
