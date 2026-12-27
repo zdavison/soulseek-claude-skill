@@ -1,4 +1,6 @@
-import type { AlbumFile, DownloadEntry, SlskdHealth, SlskdSearchResponse, TransferPhase, TransferStatus } from "./types";
+import { attemptOf, planAttempt } from "./album-attempt";
+import { classifyFormat } from "./pick-best";
+import type { AlbumEnqueueResult, AlbumFile, DownloadEntry, SlskdHealth, SlskdSearchResponse, TransferPhase, TransferStatus } from "./types";
 
 export function normalizePhase(rawState: string): TransferPhase {
   const s = rawState.toLowerCase();
@@ -107,39 +109,74 @@ export class SlskdClient {
     }
   }
 
+  /**
+   * Runs a search and returns every response slskd collected.
+   *
+   * slskd keeps responses in memory while a search runs and only stores them —
+   * in the same write that sets `endedAt` — once it is over. Until then
+   * GET /responses answers 200 with an empty list, however high `responseCount`
+   * is; even `isComplete` turns true slightly BEFORE that write. So wait for the
+   * stored result and never take an empty list at face value.
+   *
+   * A search ends by itself at 250 responses, or after 15s without a new one. One
+   * that is still trickling at `timeoutMs` is stopped (PUT), which makes slskd
+   * store what it has. If it is still not finalized `stopGraceMs` later, throw:
+   * [] always means that the finished search really found nothing.
+   */
   async searchAndCollect(
     query: string,
-    opts: { timeoutMs?: number; minResponses?: number; pollMs?: number } = {},
+    opts: { timeoutMs?: number; stopGraceMs?: number; pollMs?: number } = {},
   ): Promise<SlskdSearchResponse[]> {
-    const timeoutMs = opts.timeoutMs ?? 8000;
-    const minResponses = opts.minResponses ?? 5;
+    const timeoutMs = opts.timeoutMs ?? 45_000;
+    const stopGraceMs = opts.stopGraceMs ?? 15_000;
     const pollMs = opts.pollMs ?? 500;
 
-    const id = crypto.randomUUID();
+    // Let slskd assign the id: it records a search it then rejects with 409, so
+    // replaying the POST (see req) with an id of our own would be a duplicate key.
     const createRes = await this.req("/api/v0/searches", {
       method: "POST",
-      body: JSON.stringify({ id, searchText: query }),
+      body: JSON.stringify({ searchText: query }),
     });
-    let searchId = id;
-    try {
-      const body: any = await createRes.json();
-      if (body?.id) searchId = body.id;
-    } catch { /* slskd returned a non-JSON/empty body; use the client-generated id */ }
+    const created: any = await createRes.json().catch(() => null);
+    const searchId = created?.id;
+    if (!createRes.ok || !searchId) throw new Error(`slskd did not start a search for "${query}"`);
 
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      await sleep(pollMs);
+    let deadline = Date.now() + timeoutMs;
+    let stopped = false;
+    let last: any = null;
+    for (;;) {
+      await this.sleep(pollMs);
       const stateRes = await this.req(`/api/v0/searches/${searchId}`);
-      if (stateRes.ok) {
-        const st: any = await stateRes.json();
-        const count = st?.responseCount ?? 0;
-        if (st?.isComplete || count >= minResponses) break;
+      if (!stateRes.ok) throw new Error(`slskd lost search ${searchId} ("${query}") before it finished`);
+      last = await stateRes.json();
+      if (last?.isComplete) {
+        const res = await this.req(`/api/v0/searches/${searchId}/responses`);
+        if (!res.ok) throw new Error(`slskd lost the responses of search ${searchId} ("${query}")`);
+        const raw: any[] = await res.json();
+        if (raw.length > 0) return this.toResponses(raw);
+        if (last.endedAt && !last.responseCount) {
+          const state = String(last.state ?? "");
+          if (/errored/i.test(state) || (/cancell?ed/i.test(state) && !stopped)) {
+            throw new Error(`slskd search for "${query}" did not run to completion (${state})`);
+          }
+          return [];
+        }
+      }
+      if (Date.now() >= deadline) {
+        if (stopped) break;
+        stopped = true;
+        deadline = Date.now() + stopGraceMs;
+        if (!last?.isComplete) await this.req(`/api/v0/searches/${searchId}`, { method: "PUT" });
       }
     }
+    throw new Error(
+      `slskd search for "${query}" did not finish in time ` +
+      `(state: ${last?.state ?? "unknown"}, ${last?.responseCount ?? 0} responses reported but not available). ` +
+      `This is not an empty result; search again.`,
+    );
+  }
 
-    const res = await this.req(`/api/v0/searches/${searchId}/responses`);
-    if (!res.ok) return [];
-    const raw: any[] = await res.json();
+  private toResponses(raw: any[]): SlskdSearchResponse[] {
     return raw.map((r) => ({
       username: r.username,
       hasFreeUploadSlot: !!r.hasFreeUploadSlot,
@@ -167,7 +204,7 @@ export class SlskdClient {
     // to allow async registration, and disambiguate by matching both filename and size.
     const terminalRe = /succeeded|errored|cancelled|canceled|timedout|rejected/i;
     for (let attempt = 0; attempt < 3; attempt++) {
-      if (attempt > 0) await sleep(500);
+      if (attempt > 0) await this.sleep(500);
       const res = await this.req(`/api/v0/transfers/downloads/${encodeURIComponent(username)}`);
       if (!res.ok) continue;
       const body: any = await res.json();
@@ -212,33 +249,59 @@ export class SlskdClient {
       state: t.state ?? "",
       bytesTransferred: t.bytesTransferred ?? t.bytesReceived ?? 0,
       averageSpeed: t.averageSpeed ?? 0,
+      batchId: t.batchId ?? null,
+      requestedAt: t.requestedAt ?? null,
     }));
   }
 
   /**
-   * Enqueues several files from one peer in a single request (an album folder).
-   * Returns how many of them slskd lists as non-terminal transfers afterwards,
-   * retrying briefly because slskd registers them asynchronously.
+   * Enqueues an album folder as one download attempt, saved to a local folder no
+   * other attempt uses (see planAttempt), via slskd's batch endpoint — the only
+   * one that accepts a destination. One request per local folder, so one in all
+   * unless the album has disc subfolders.
+   *
+   * An attempt that cannot fetch every audio file is no use: it is cancelled
+   * again and this throws. Rejected extras are only reported, in `failures`.
    */
-  async enqueueMany(username: string, files: AlbumFile[]): Promise<number> {
-    await this.req(`/api/v0/transfers/downloads/${encodeURIComponent(username)}`, {
-      method: "POST",
-      body: JSON.stringify(files.map((f) => ({ filename: f.filename, size: f.size }))),
-    });
-    const wanted = new Set(files.map((f) => `${f.filename}\u0000${f.size}`));
-    let registered = 0;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (attempt > 0) await sleep(500);
-      const seen = new Set(
-        (await this.listDownloads(username))
-          .filter((e) => normalizePhase(e.state) !== "failed" && normalizePhase(e.state) !== "succeeded")
-          .map((e) => `${e.filename}\u0000${e.size}`)
-          .filter((k) => wanted.has(k)),
-      );
-      registered = seen.size;
-      if (registered >= wanted.size) break;
+  async enqueueAlbum(username: string, folder: string, files: AlbumFile[]): Promise<AlbumEnqueueResult> {
+    const plan = planAttempt(folder, files);
+    const failures: AlbumEnqueueResult["failures"] = [];
+    try {
+      for (const b of plan.batches) {
+        const res = await this.req("/api/v0/transfers/downloads/batches", {
+          method: "POST",
+          body: JSON.stringify({
+            id: b.id,
+            username,
+            files: b.files.map((f) => ({ filename: f.filename, size: f.size })),
+            options: { destination: b.destination },
+          }),
+        });
+        // req() lets 404 through; here it means the peer is offline.
+        if (!res.ok) throw new Error(`could not enqueue from ${username}: ${await res.text()}`);
+        const body: any = await res.json();
+        for (const f of body?.failures ?? []) failures.push({ filename: f.filename, message: f.message ?? "" });
+      }
+      const audio = failures.filter((f) => classifyFormat(f.filename) !== "other");
+      if (audio.length > 0) {
+        throw new Error(
+          `slskd rejected ${audio.length} track(s) from ${username}, first: ${audio[0].filename} (${audio[0].message})`,
+        );
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      // Best effort: the enqueue error is the one worth reporting.
+      try {
+        for (const t of await this.listDownloads(username)) {
+          if (attemptOf(t.batchId) === plan.attempt && normalizePhase(t.state) !== "succeeded") {
+            await this.cancel(username, t.id, true);
+          }
+        }
+      } catch { /* keep the original error */ }
+      const old = /-> (400|405) /.test(msg) ? " (album downloads need slskd 0.26.0 or newer; check its version)" : "";
+      throw new Error(msg + old);
     }
-    return registered;
+    return { directory: plan.directory, registered: files.length - failures.length, failures };
   }
 
   async cancel(username: string, id: string, remove = true): Promise<void> {

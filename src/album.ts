@@ -5,6 +5,7 @@ import {
   DEFAULT_SEARCH_LIMIT, LOSSLESS, SUSPECT_FAKE_PENALTY,
   classifyFormat, impliedKbps, losslessSanity, tierScore,
 } from "./pick-best";
+import { attemptDirectory, attemptOf, baseName, inFolder, parentDir } from "./album-attempt";
 import { normalizePhase } from "./slskd-client";
 import type {
   AlbumCandidate, AlbumFile, AlbumStatus, DownloadEntry, Format, Policy,
@@ -12,18 +13,6 @@ import type {
 } from "./types";
 
 // ---- paths ----------------------------------------------------------------
-
-// Soulseek paths are usually Windows-style (`\`), but some clients share `/`.
-function lastSep(path: string): number {
-  return Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
-}
-export function parentDir(path: string): string {
-  const i = lastSep(path);
-  return i < 0 ? "" : path.slice(0, i);
-}
-export function baseName(path: string): string {
-  return path.slice(lastSep(path) + 1);
-}
 
 // "CD1", "Disc 2", "disk-3": a per-disc subfolder of a multi-disc album.
 const DISC_DIR_RE = /^(cd|disc|disk)\s*[-_]?\s*\d+\b/i;
@@ -37,11 +26,6 @@ export function albumFolderOf(filename: string): string {
     if (up) return up;
   }
   return dir;
-}
-
-// True when `filename` lives under `folder` (at any depth).
-export function inFolder(filename: string, folder: string): boolean {
-  return filename.startsWith(folder + "\\") || filename.startsWith(folder + "/");
 }
 
 // ---- file roles -----------------------------------------------------------
@@ -294,7 +278,19 @@ export function pickAlbums(
 
 // ---- status aggregation -----------------------------------------------------
 
-// The entries for `folder`, one per filename. Re-enqueueing a file leaves the
+// The most recent album-download attempt among `entries`, or null if none of them
+// came from album-download.
+export function latestAttempt(entries: DownloadEntry[]): string | null {
+  let best: DownloadEntry | null = null;
+  for (const e of entries) {
+    if (attemptOf(e.batchId) && (!best || (e.requestedAt ?? "") > (best.requestedAt ?? ""))) best = e;
+  }
+  return attemptOf(best?.batchId);
+}
+
+// The entries for `folder`, one per filename, from its latest attempt only: a
+// file an earlier attempt finished is in another local folder and says nothing
+// about this one. Re-enqueueing a file leaves the
 // old (terminal) record next to the new one, so prefer an active entry, then a
 // succeeded one, then whatever is left.
 export function folderEntries(entries: DownloadEntry[], folder: string): DownloadEntry[] {
@@ -303,8 +299,10 @@ export function folderEntries(entries: DownloadEntry[], folder: string): Downloa
     const p = normalizePhase(e.state);
     return p === "in_progress" || p === "queued" ? 2 : p === "succeeded" ? 1 : 0;
   };
-  for (const e of entries) {
-    if (!inFolder(e.filename, folder)) continue;
+  const under = entries.filter((e) => inFolder(e.filename, folder));
+  const attempt = latestAttempt(under);
+  for (const e of under) {
+    if (attemptOf(e.batchId) !== attempt) continue;
     const cur = byName.get(e.filename);
     if (!cur || rank(e) > rank(cur)) byName.set(e.filename, e);
   }
@@ -334,8 +332,9 @@ export function aggregateAlbumStatus(username: string, folder: string, entries: 
   else if (active > 0) phase = c.in_progress > 0 || c.succeeded > 0 ? "in_progress" : "queued";
   else phase = c.succeeded > 0 ? "partial" : "failed";
 
+  const attempt = latestAttempt(files);
   return {
-    username, folder, phase, total,
+    username, folder, directory: attempt ? attemptDirectory(folder, attempt) : null, phase, total,
     succeeded: c.succeeded, failed: c.failed, inProgress: c.in_progress, queued: c.queued,
     size, bytesTransferred: bytes,
     percentComplete: size > 0 ? Math.round((bytes / size) * 100) : 0,

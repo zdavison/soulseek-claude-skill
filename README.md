@@ -71,6 +71,9 @@ $SS album-cancel --username "<username>" --folder "<folder>"
 
 Each command prints one line of JSON to stdout. `download` reads the chosen candidate
 (`{username, filename, size}`) as JSON on stdin. Downloads land under `~/Music/soulseek/`.
+Each `album-download` saves into a new folder, `<album folder> [<id>]`, so a fallback never
+mixes two peers' copies. `album-cancel` deletes no files; it lists the abandoned folders in
+`leftovers`. Album downloads need slskd 0.26.0 or newer (the pinned release).
 
 ## Development
 
@@ -83,6 +86,7 @@ bun run typecheck # tsc --noEmit
 
 - `src/cli.ts` — the CLI: `health | search | download | status | cancel | album-search | album-download | album-status | album-cancel | toon` (the skill's only entrypoint)
 - `src/album.ts` — album/EP folder grouping, ranking and transfer-status aggregation
+- `src/album-attempt.ts` — gives each album download its own local folder
 - `src/slskd-client.ts` — typed slskd REST client
 - `src/ensure-slskd.ts` — lazy-launch slskd before the first call that needs it
 - `src/slskd-binary.ts` — resolve the slskd binary for native launch (PATH first, else auto-download the pinned release)

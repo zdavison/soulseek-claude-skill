@@ -57,7 +57,7 @@ test("searchAndCollect creates search, polls, returns responses", async () => {
     "/api/v0/searches": () => Response.json({ id: "abc" }),
   });
   const c = new SlskdClient("http://localhost:5030", "k");
-  const out = await c.searchAndCollect("query", { timeoutMs: 2000, minResponses: 1, pollMs: 1 });
+  const out = await c.searchAndCollect("query", { timeoutMs: 2000, pollMs: 1 });
   expect(out).toHaveLength(1);
   expect(out[0].username).toBe("u");
 });
@@ -253,27 +253,7 @@ test("listDownloads flattens directories into normalized entries", async () => {
   const c = new SlskdClient("http://localhost:5030", "k");
   const out = await c.listDownloads("peer");
   expect(out).toEqual([
-    { id: "1", filename: "A\\1.flac", size: 10, state: "InProgress", bytesTransferred: 4, averageSpeed: 2 },
-    { id: "2", filename: "A\\CD2\\2.flac", size: 20, state: "Queued", bytesTransferred: 0, averageSpeed: 0 },
+    { id: "1", filename: "A\\1.flac", size: 10, state: "InProgress", bytesTransferred: 4, averageSpeed: 2, batchId: null, requestedAt: null },
+    { id: "2", filename: "A\\CD2\\2.flac", size: 20, state: "Queued", bytesTransferred: 0, averageSpeed: 0, batchId: null, requestedAt: null },
   ]);
-});
-
-test("enqueueMany posts all files in one request and counts registered transfers", async () => {
-  const posts: any[] = [];
-  mockFetch({
-    "POST /api/v0/transfers/downloads/peer": () => new Response(null, { status: 201 }),
-    "GET /api/v0/transfers/downloads/peer": () => Response.json({ directories: [{ files: [
-      { id: "1", filename: "A\\1.flac", size: 10, state: "Queued, Locally" },
-      { id: "2", filename: "A\\cover.jpg", size: 5, state: "Queued, Locally" },
-    ]}]}),
-  });
-  const inner = globalThis.fetch as any;
-  globalThis.fetch = (async (input: any, init?: any) => {
-    if ((init?.method ?? "GET") === "POST") posts.push(JSON.parse(init.body));
-    return inner(input, init);
-  }) as any;
-  const c = new SlskdClient("http://localhost:5030", "k");
-  const n = await c.enqueueMany("peer", [{ filename: "A\\1.flac", size: 10 }, { filename: "A\\cover.jpg", size: 5 }]);
-  expect(posts).toEqual([[{ filename: "A\\1.flac", size: 10 }, { filename: "A\\cover.jpg", size: 5 }]]);
-  expect(n).toBe(2);
 });

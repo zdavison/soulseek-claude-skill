@@ -81,7 +81,11 @@ For a whole album or EP, use the [Album / EP workflow](#album--ep-workflow) inst
    ```bash
    jq '.candidates' /tmp/ss.json | $SS toon
    ```
-   If `.candidates` is empty:
+   A search usually takes 2–20s and at most about a minute, because slskd only hands
+   over results once the search is finished; allow the command 3 minutes (that also
+   covers slskd's first login). If it **exits with an error**, that is not "nothing
+   found": search again once, then report the error.
+   If `.candidates` is empty, the search did finish, with nothing usable:
    - `lossless-only`: tell the user no lossless copy was found; ask whether to retry as `lossless-first`.
    - otherwise: broaden once (drop featured artists, remove punctuation, try "title artist") and search again.
 
@@ -139,6 +143,7 @@ one peer instead of one file.
    fullest matching folder), bit depth / hi-res, whether the folder name matches
    the album, free slot, queue, and extras (`+cover, cue, log`). Folders that are
    mostly fake lossless are dropped, as with single tracks.
+   Timing and errors are as for `search` above: an error is not an empty result.
    If `.candidates` is empty, broaden once (drop "Deluxe"/"Remastered"/year,
    punctuation, or try just the album title with the artist) and search again.
 
@@ -146,16 +151,23 @@ one peer instead of one file.
    and size you chose and why. Keep the rest for fallback.
 
 4. **Download.** Pipe the whole candidate (it carries `files`) into `album-download`;
-   every file is enqueued in one slskd request:
+   every file is enqueued as one download attempt:
    ```bash
    jq -c '.candidates[0]' /tmp/ssa.json | $SS album-download
-   # -> { username, folder, enqueued, registered }
+   # -> { username, folder, directory, enqueued, registered, failures }
    ```
+   `directory` is the local folder of this attempt, under slskd's downloads
+   directory: `<album folder> [<8-digit id>]`. Every attempt gets a new one, so two
+   peers' copies never mix, nor do they mix with a folder that was already there.
+   `failures` lists rejected extras (cover/cue/log); mention them, nothing more.
+   If the command exits with an error (peer offline, a track rejected), nothing is
+   left queued: fall back. The exception is an error that mentions slskd 0.26.0 —
+   another peer won't help if slskd is too old, so stop and report it.
 
 5. **Monitor loop.** Poll every ~10s with the candidate's `username` and `folder`:
    ```bash
    $SS album-status --username "<username>" --folder "<folder>"
-   # -> { phase, total, succeeded, failed, inProgress, queued, size, bytesTransferred, percentComplete, averageSpeed, failedFiles }
+   # -> { directory, phase, total, succeeded, failed, inProgress, queued, size, bytesTransferred, percentComplete, averageSpeed, failedFiles }
    ```
    - `phase == "succeeded"` → done (every file arrived). Go to step 6.
    - `phase == "partial"` → everything finished but some files failed. If only
@@ -166,18 +178,21 @@ one peer instead of one file.
      (~90s) → stalled: `album-cancel`, then fall back.
    - `phase == "queued"` with no progress after ~2 minutes → `album-cancel`, then fall back.
    ```bash
-   $SS album-cancel --username "<username>" --folder "<folder>"   # -> { cancelled: n }
+   $SS album-cancel --username "<username>" --folder "<folder>"   # -> { cancelled: n, leftovers: [directory] }
    ```
-   `album-cancel` cancels and removes the folder's unfinished transfers; files
-   that already succeeded are left in place.
+   `album-cancel` cancels and removes the folder's unfinished transfers. It never
+   deletes files: tracks that already finished stay in the abandoned attempt's own
+   folder, listed in `leftovers`. Keep that list for the report, and do not delete
+   those folders yourself unless the user asks.
    - **Fallback:** move to the next folder candidate (skip any from the `username`
      you just abandoned), `album-download` it, repeat the loop. Cap at **3** folder
      candidates total — albums are big, so don't churn through the whole list.
 
-6. **Verify & report.** On success, report the album folder (under
-   `~/Music/soulseek/`), format, track count, total size, and how many fallbacks it
+6. **Verify & report.** On success, report the album folder
+   (`~/Music/soulseek/<directory>`, with `directory` from `album-status`), format, track count, total size, and how many fallbacks it
    took. If you had to settle for an incomplete folder, mixed formats, hi-res or a
-   lossy copy, say so explicitly. If all 3 candidates fail, list what was tried.
+   lossy copy, say so explicitly. Name any `leftovers` folders from abandoned
+   attempts as incomplete copies the user can delete. If all 3 candidates fail, list what was tried.
 
 ## Guardrails
 

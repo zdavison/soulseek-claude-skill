@@ -115,6 +115,15 @@ export interface DownloadEntry {
   state: string;
   bytesTransferred: number;
   averageSpeed: number;
+  batchId?: string | null;      // slskd batch; its first 8 hex digits identify the album attempt
+  requestedAt?: string | null;  // ISO timestamp
+}
+
+// What enqueueing an album attempt did.
+export interface AlbumEnqueueResult {
+  directory: string;   // local folder of this attempt, relative to slskd's downloads directory
+  registered: number;  // files slskd accepted
+  failures: { filename: string; message: string }[];  // rejected extras
 }
 
 // Aggregate status of every transfer under an album folder.
@@ -127,6 +136,7 @@ export type AlbumPhase = TransferPhase | "partial";
 export interface AlbumStatus {
   username: string;
   folder: string;
+  directory: string | null;  // local folder, relative to slskd's downloads directory; null if not from album-download
   phase: AlbumPhase;
   total: number;
   succeeded: number;

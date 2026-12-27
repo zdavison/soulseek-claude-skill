@@ -248,18 +248,28 @@ test("album-download enqueues every file of the candidate in one request", async
   const cand = (sout[0] as any).candidates[0];
   const { d, out } = deps({
     readStdin: async () => JSON.stringify(cand),
-    client: albumClient({ enqueueMany: async (...args: any[]) => { calls.push(args); return 3; } }),
+    client: albumClient({ enqueueAlbum: async (...args: any[]) => {
+      calls.push(args);
+      return { directory: "Album [12345678]", registered: 3, failures: [] };
+    } }),
   });
   await runCli(["album-download"], d);
   expect(calls).toHaveLength(1);
   expect(calls[0][0]).toBe("alice");
-  expect(calls[0][1].map((f: any) => f.filename)).toEqual(cand.files.map((f: any) => f.filename));
-  expect(out[0]).toEqual({ username: "alice", folder: ALBUM, enqueued: 3, registered: 3 });
+  expect(calls[0][2].map((f: any) => f.filename)).toEqual(cand.files.map((f: any) => f.filename));
+  expect(out[0]).toEqual({ username: "alice", folder: ALBUM, directory: "Album [12345678]",
+    enqueued: 3, registered: 3, failures: [] });
 });
 
 test("album-download rejects a candidate without files", async () => {
   const { d } = deps({ readStdin: async () => JSON.stringify({ username: "a", folder: "f", files: [] }) });
   await expect(runCli(["album-download"], d)).rejects.toThrow("files");
+});
+
+test("album-download rejects files outside the folder", async () => {
+  const { d } = deps({ readStdin: async () =>
+    JSON.stringify({ username: "a", folder: "f", files: [{ filename: "g\\1.flac", size: 1 }] }) });
+  await expect(runCli(["album-download"], d)).rejects.toThrow("inside folder");
 });
 
 test("album-status aggregates the folder's transfers", async () => {
@@ -288,5 +298,5 @@ test("album-cancel cancels+removes unfinished transfers in the folder only", asy
   }) });
   await runCli(["album-cancel", "--username", "alice", "--folder", ALBUM], d);
   expect(cancelled).toEqual([["alice", "q", true]]);
-  expect(out[0]).toEqual({ cancelled: 1 });
+  expect(out[0]).toEqual({ cancelled: 1, leftovers: [] });
 });

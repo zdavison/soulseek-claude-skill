@@ -15,13 +15,14 @@ import { SlskdClient, normalizePhase } from "./slskd-client";
 import { pickBest } from "./pick-best";
 import { ensureSlskd } from "./ensure-slskd";
 import { toon } from "./toon";
-import { aggregateAlbumStatus, inFolder, pickAlbums } from "./album";
+import { aggregateAlbumStatus, pickAlbums } from "./album";
+import { attemptDirectory, attemptOf, inFolder } from "./album-attempt";
 import type { Policy } from "./types";
 
 // The slskd surface the CLI needs — mirrors the client, injectable for tests.
 export type ClientLike = Pick<
   SlskdClient,
-  "health" | "searchAndCollect" | "enqueue" | "transferStatus" | "cancel" | "enqueueMany" | "listDownloads"
+  "health" | "searchAndCollect" | "enqueue" | "transferStatus" | "cancel" | "enqueueAlbum" | "listDownloads"
 >;
 
 export interface CliDeps {
@@ -70,7 +71,7 @@ export async function runCli(argv: string[], d: CliDeps): Promise<void> {
       if (!a.query) d.fail("--query is required");
       const policy: Policy = (a.policy as Policy) ?? "lossless-first";
       await d.ensure();
-      const responses = await d.client.searchAndCollect(a.query, { minResponses: 5, timeoutMs: 8000 });
+      const responses = await d.client.searchAndCollect(a.query);
       d.write({ candidates: pickBest(responses, policy) });
       return;
     }
@@ -105,12 +106,13 @@ export async function runCli(argv: string[], d: CliDeps): Promise<void> {
       if (!a.artist || !a.album) d.fail("--artist and --album are required");
       const policy: Policy = (a.policy as Policy) ?? "lossless-first";
       await d.ensure();
-      const responses = await d.client.searchAndCollect(`${a.artist} ${a.album}`, { minResponses: 10, timeoutMs: 10000 });
+      const responses = await d.client.searchAndCollect(`${a.artist} ${a.album}`);
       d.write({ candidates: pickAlbums(responses, { artist: a.artist, album: a.album }, policy) });
       return;
     }
 
-    // Enqueue every file of a chosen album candidate in one slskd request.
+    // Enqueue every file of a chosen album candidate into a local folder of its
+    // own, so an abandoned attempt can never mix with the next one.
     // Reads { username, folder, files: [{filename, size}] } from stdin.
     case "album-download": {
       const text = await d.readStdin();
@@ -122,10 +124,12 @@ export async function runCli(argv: string[], d: CliDeps): Promise<void> {
       if (!c.username || !c.folder || !filesOk) {
         d.fail('stdin must be {"username","folder","files":[{"filename","size"}]} (e.g. candidates[0] from album-search)');
       }
+      if (!c.files.every((f: any) => inFolder(f.filename, c.folder))) d.fail("every file must be inside folder");
       await d.ensure();
       const files = c.files.map((f: any) => ({ filename: f.filename, size: f.size }));
-      const registered = await d.client.enqueueMany(c.username, files);
-      d.write({ username: c.username, folder: c.folder, enqueued: files.length, registered });
+      const r = await d.client.enqueueAlbum(c.username, c.folder, files);
+      d.write({ username: c.username, folder: c.folder, directory: r.directory,
+        enqueued: files.length, registered: r.registered, failures: r.failures });
       return;
     }
 
@@ -139,15 +143,22 @@ export async function runCli(argv: string[], d: CliDeps): Promise<void> {
       return;
     }
 
-    // Cancel + remove every unfinished transfer in an album folder (succeeded
-    // files are left alone) before falling back to the next candidate.
+    // Cancel + remove every unfinished transfer in an album folder before
+    // falling back to the next candidate. Never deletes anything on disk:
+    // finished files stay in the abandoned attempt's own folder, which is
+    // reported in `leftovers`.
     case "album-cancel": {
       if (!a.username || !a.folder) d.fail("--username and --folder are required");
       await d.ensure();
-      const pending = (await d.client.listDownloads(a.username))
-        .filter((e) => inFolder(e.filename, a.folder) && normalizePhase(e.state) !== "succeeded");
+      const entries = (await d.client.listDownloads(a.username)).filter((e) => inFolder(e.filename, a.folder));
+      const pending = entries.filter((e) => normalizePhase(e.state) !== "succeeded");
       for (const e of pending) await d.client.cancel(a.username, e.id, true);
-      d.write({ cancelled: pending.length });
+      const leftovers = new Set<string>();
+      for (const e of entries) {
+        const attempt = attemptOf(e.batchId);
+        if (attempt && normalizePhase(e.state) === "succeeded") leftovers.add(attemptDirectory(a.folder, attempt));
+      }
+      d.write({ cancelled: pending.length, leftovers: [...leftovers] });
       return;
     }
 
